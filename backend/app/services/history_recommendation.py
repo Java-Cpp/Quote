@@ -5,7 +5,7 @@ import math
 import re
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import Float, cast, func, select
 from sqlalchemy.orm import Session
 
 from app.models.supplier import HistoricalPrice, PurchaseOrder, Supplier
@@ -66,6 +66,30 @@ def _target_dims(payload: dict[str, Any]) -> list[float]:
         vals = [_number(v) for v in raw]
         return sorted(v for v in vals if v is not None and v > 0)[:3]
     return []
+
+
+def _target_surface_area(
+    dims: list[float], payload: dict[str, Any], shape: str | None
+) -> float | None:
+    """目标件的表面积：优先取显式传入值，方件缺失时用三边尺寸估算。
+
+    历史方件的表面积来自 STEP 3D 解析的「真实表面积」（含倒角/孔/槽），而目标侧
+    常只带三边尺寸、缺表面积。若直接填 0，方件向量第 6 维会与历史件错位、L2 距离
+    被撑爆。此处用理想长方体公式 2×(a·b+a·c+b·c) 估算，与真实值偏差约 ±30% 内，
+    经 log 归一后对距离影响极小，足以消除「0 vs 有值」的错位。
+    """
+    explicit = _number(payload.get("surface_area_mm2"))
+    if explicit is not None and explicit > 0:
+        return explicit
+    # 仅方件（SQUARE，三边尺寸语义）需要估算；圆柱类表面积已在 build_feature_vector
+    # 内主动置空，不规则件无三边语义，均无需估算。
+    if _shape_key(shape) != "SQUARE":
+        return None
+    positive = sorted(v for v in dims if v is not None and v > 0)
+    if len(positive) != 3:
+        return None
+    a, b, c = positive
+    return 2.0 * (a * b + a * c + b * c)
 
 
 def _similarity(target: dict[str, Any], row: dict[str, Any]) -> tuple[float, list[str]]:
@@ -219,7 +243,7 @@ def recommend_history_price(db: Session, payload: dict[str, Any]) -> dict[str, A
         weight_kg=target["weight_kg"],
         volume_mm3=_number(payload.get("volume_mm3")),
         quantity=quantity,
-        surface_area_mm2=_number(payload.get("surface_area_mm2")),
+        surface_area_mm2=_target_surface_area(target_dims, payload, target["shape"]),
         shape=payload.get("shape"),
         tolerance_grade=payload.get("tolerance_grade"),
         appearance=payload.get("appearance"),
@@ -246,6 +270,24 @@ def recommend_history_price(db: Session, payload: dict[str, Any]) -> dict[str, A
         vector_filters += (
             (fv_surface == st)
             | (fv_surface.is_(None)),
+        )
+    # 第 2 层硬隔离：形态 —— 圆/方/钣金的向量前 3 维语义不同，跨形态相似度无意义，
+    # 必须在召回层直接排除（历史件形态为空时保留兜底，照顾老数据）。
+    target_shape = target.get("shape")
+    if target_shape:
+        fv_shape = HistoricalPrice.feature_vector["shape"].as_string()
+        vector_filters += (
+            (fv_shape == target_shape)
+            | (fv_shape.is_(None)),
+        )
+    # 第 2 层硬隔离：重量软区间 —— 重量受密度/壁厚/公差影响有波动，不能用精确相等，
+    # 用相对区间 [目标×0.5, 目标×2.0] 过滤明显错量级的件（历史件重量为空时保留兜底）。
+    if target_weight:
+        lo, hi = target_weight * 0.5, target_weight * 2.0
+        fv_weight = cast(HistoricalPrice.feature_vector["weight_kg"].as_string(), Float)
+        vector_filters += (
+            (fv_weight.is_(None))
+            | (fv_weight >= lo) & (fv_weight <= hi),
         )
     sample_count = db.scalar(
         select(func.count(HistoricalPrice.id)).where(*vector_filters)
