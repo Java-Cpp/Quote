@@ -1,0 +1,48 @@
+# 依赖与构建产物
+node_modules/
+frontend/dist/
+dist/
+
+# Python 缓存
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# 本地数据与图纸（原始图纸、解析结果、大文件）
+.data/
+samples/
+*.rar
+*.step
+*.STEP
+*.dwg
+*.DWG
+
+# 运行时存储与日志
+backend/storage/
+storage/
+*.log
+
+# 敏感配置
+backend/.env
+.env
+# 公网隧道 / 环境公开配置（含 cpolar 域名等内网信息）
+.env.public
+*.env.public
+# 临时文件（识图落盘）
+temp/
+*.tmp
+
+# 业务数据（历史成交、价格、体积清单等，含真实供应商/价格，不提交公开仓库）
+backend/app/data/*.json
+*.xlsx
+*.xls
+*.csv
+
+# 工作区内部数据
+.workbuddy/
+
+# 系统文件
+.DS_Store
+Thumbs.db
