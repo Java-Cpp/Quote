@@ -40,6 +40,9 @@ backend/app/data/*.json
 *.xls
 *.csv
 
+# Windows 本地启动脚本（含本机服务名、演示账号等本地环境信息）
+*.bat
+
 # 工作区内部数据
 .workbuddy/
 
