@@ -168,7 +168,14 @@ def _similarity(target: dict[str, Any], row: dict[str, Any]) -> tuple[float, lis
         parts.append((0.02, 1.0 if bool(t_laser) == bool(h_laser) else 0.0, "打码"))
 
     denom = sum(weight for weight, _, _ in parts)
-    score = sum(weight * value for weight, value, _ in parts) / denom if denom else 0.0
+    if denom == 0:
+        # 双方均无可比软特征（形态/工序/公差/外观/螺纹/打码全部缺失或单侧缺失）时，
+        # 精排层不提供额外信息，返回中性分 1.0 —— 既不因「无可比项」而误判为 0 分、
+        # 也不凭空加分，让综合分完全由向量分主导。
+        # 否则方件（DWG 常无形态关键词/公差/外观标注）即使向量完美匹配（向量分 0.9999），
+        # 也会被 0.70×0.9999 + 0.30×0 = 0.70 卡在 80% 阈值以下，导致大面积漏召回。
+        return 1.0, explanations
+    score = sum(weight * value for weight, value, _ in parts) / denom
     return score, explanations
 
 
@@ -230,7 +237,9 @@ def recommend_history_price(db: Session, payload: dict[str, Any]) -> dict[str, A
         "quantity": quantity,
         # 用与向量层一致的形态推断结果（含「两短一长→CYLINDER」防御纠正），
         # 避免向量层已把误判的 SQUARE 纠正为 CYLINDER、精排层却仍按 SQUARE vs CYLINDER 判 0 分。
-        "shape": infer_effective_shape(target_dims, payload.get("shape")),
+        "shape": infer_effective_shape(
+            target_dims, payload.get("shape"), volume_mm3=_number(payload.get("volume_mm3"))
+        ),
         "processes": payload.get("processes") or [],
         "tolerance_grade": payload.get("tolerance_grade"),
         "appearance": payload.get("appearance"),
@@ -282,8 +291,11 @@ def recommend_history_price(db: Session, payload: dict[str, Any]) -> dict[str, A
         )
     # 第 2 层硬隔离：重量软区间 —— 重量受密度/壁厚/公差影响有波动，不能用精确相等，
     # 用相对区间 [目标×0.5, 目标×2.0] 过滤明显错量级的件（历史件重量为空时保留兜底）。
-    if target_weight:
-        lo, hi = target_weight * 0.5, target_weight * 2.0
+    # 注意：必须用「估算后的重量」target["weight_kg"]（体积×密度自动计算），而非原始
+    # payload 的 weight_kg —— 方件/钣金件 DWG 常不写重量，但体积×密度能可靠算出重量。
+    effective_weight = target.get("weight_kg")
+    if effective_weight:
+        lo, hi = effective_weight * 0.5, effective_weight * 2.0
         fv_weight = cast(HistoricalPrice.feature_vector["weight_kg"].as_string(), Float)
         vector_filters += (
             (fv_weight.is_(None))

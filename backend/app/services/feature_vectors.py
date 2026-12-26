@@ -75,7 +75,12 @@ def is_irregular_shape(value: Any) -> bool:
     return _shape_key(value) in _IRREGULAR_SHAPES
 
 
-def infer_effective_shape(dims: list[float] | None, shape: Any, weight_basis: Any = None) -> str | None:
+def infer_effective_shape(
+    dims: list[float] | None,
+    shape: Any,
+    weight_basis: Any = None,
+    volume_mm3: float | None = None,
+) -> str | None:
     """推断「向量层实际编码时采用的形态」，供向量构建与精排层共用，保证两层一致。
 
     形态取值统一为三类：CYLINDER（圆柱类）/ SQUARE（方件）/ IRREGULAR（不规则），
@@ -85,8 +90,7 @@ def infer_effective_shape(dims: list[float] | None, shape: Any, weight_basis: An
     1. ``weight_basis`` 文本含圆柱语义（Φ直径×L长度）→ CYLINDER；
     2. ``shape`` 本身是圆柱类（CYLINDER，或旧值 ROD/TUBE/LENGTH）→ 保持；
     3. 否则若 dims 呈「两短一长」且两个短边相等/接近（圆柱 bbox 特征，
-       如 [6,6,110] 直径 6 × 长 110），判为 CYLINDER——即使 AI/规则误判成 SQUARE，
-       也按圆柱类编码，避免与历史圆柱件在形态上错位。
+       如 [6,6,110] 直径 6 × 长 110），并辅以体积判断（排除正方形截面方棒）→ CYLINDER；
     4. 其余返回归一化后的 shape（无则 None）。
 
     精排层 ``_similarity`` 必须用同一结果比较形态，否则向量层已把 SQUARE 纠正为
@@ -94,15 +98,16 @@ def infer_effective_shape(dims: list[float] | None, shape: Any, weight_basis: An
     """
     semantic_round = round_part_dims(weight_basis)
     round_shape = bool(semantic_round) or is_round_shape(shape)
-    if not round_shape and dims:
-        positive = sorted(v for v in (_positive_number(v) for v in dims) if v is not None)
-        if len(positive) == 3:
-            a, b, c = positive
-            if a > 0 and (a / b) > 0.9 and (a / c) < 0.8:
-                round_shape = True
+    # 几何防御纠正：仅当 shape 完全未知（None/空）时才用 bbox「两短一长」+ 体积辅助判圆柱。
+    # 当 shape 已有明确标注（SQUARE/CYLINDER/IRREGULAR）时信任标注，不再用几何覆盖——
+    # 否则会把「正方形截面方棒」（如 15×15×276，标注 SQUARE）误判成圆柱（直径 15 长 276）。
+    # AI 识图阶段已由 _reconcile_geometry_with_3d 用体积校正了误判，这里无需重复粗劣的几何纠正。
+    shape_key = _shape_key(shape) if shape else None
+    if not round_shape and not shape_key:
+        round_shape = _is_cylinder_bbox(dims, volume_mm3)
     if round_shape and not is_round_shape(shape):
         return "CYLINDER"
-    return _shape_key(shape) if shape else None
+    return shape_key
 
 
 def resolve_effective_shape(blank_shape: Any, shape: Any, weight_basis: Any) -> str | None:
@@ -158,6 +163,35 @@ def _positive_number(value: Any) -> float | None:
     except (TypeError, ValueError):
         return None
     return number if math.isfinite(number) and number > 0 else None
+
+
+def _is_cylinder_bbox(dims: list[float] | None, volume_mm3: float | None = None) -> bool:
+    """判断 dims 包围盒是否「圆柱」——bbo bbox「两短一长 + 短边接近」基础上，用体积进一步区分圆柱 vs 方棒。
+
+    纯 bbox 规则（两短一长）会把「正方形截面的方棒」（如 15×15×276）误判成圆柱（直径 15 长 276），
+    因为两者包围盒完全相同。必须用体积区分：
+    - 圆柱体积 ≈ π/4·d²·L ≈ 0.785 × bbox 体积；
+    - 方棒体积 = bbox 体积。
+    当提供了体积时，只有体积明显接近圆柱体积才判圆柱；未提供体积时退化为纯 bbox 规则。
+    """
+    if not dims:
+        return False
+    positive = sorted(v for v in (_positive_number(v) for v in dims) if v is not None)
+    if len(positive) != 3:
+        return False
+    a, b, c = positive  # a ≤ b ≤ c
+    if a <= 0 or not ((a / b) > 0.9 and (a / c) < 0.8):
+        return False
+    if volume_mm3 is None or volume_mm3 <= 0:
+        return True  # 无体积信息，退化为纯 bbox 规则
+    cyl_v = math.pi * (a / 2.0) ** 2 * c
+    box_v = a * b * c
+    if cyl_v <= 0:
+        return False
+    # 体积接近实心圆柱（允许孔/倒角略小），且明显小于方料体积 → 圆柱
+    return abs(volume_mm3 - cyl_v) <= 0.15 * cyl_v or (
+        volume_mm3 <= cyl_v * 1.15 and volume_mm3 < box_v * 0.92
+    )
 
 
 def dimensions_from_basis(weight_basis: Any) -> list[float]:
@@ -287,13 +321,12 @@ def build_feature_vector(
     # SQUARE，但其 bbox 明显是圆柱（如 [55,55,342]），应先纠正为 CYLINDER，再决定是否置空尺寸，
     # 否则「不规则置空尺寸」会抢在防御推断之前把 dims 清空，导致推断失效、尺寸维错位。
     irregular_shape = is_irregular_shape(shape)
-    if not round_shape and dims:
-        positive = sorted(v for v in (_positive_number(v) for v in dims) if v is not None)
-        if len(positive) == 3:
-            a, b, c = positive
-            if a > 0 and (a / b) > 0.9 and (a / c) < 0.8:
-                round_shape = True
-                irregular_shape = False  # 实为圆柱/圆棒，撤销「不规则」判定
+    # 几何防御纠正：仅当 shape 完全未知（None/空）时才用 bbox「两短一长」+ 体积辅助判圆柱。
+    # shape 已有明确标注（SQUARE/CYLINDER/IRREGULAR）时信任标注，避免把「正方形截面方棒」
+    # （如 15×15×276，标注 SQUARE）误判成圆柱。AI 识图阶段已由 _reconcile_geometry_with_3d
+    # 用体积校正，这里无需重复粗劣的几何纠正。
+    if not round_shape and not _shape_key(shape):
+        round_shape = _is_cylinder_bbox(dims, volume_mm3)
 
     # 不规则/未知形态：无可靠尺寸语义，尺寸维（前 3 维）统一置空，
     # 与历史件（不规则件尺寸留空）保持一致，避免误填的三边尺寸污染向量距离。
